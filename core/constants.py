@@ -4,6 +4,7 @@ from __future__ import annotations
 
 # ps5debug-NG opcodes
 CMD_PROC_WRITE = 0xBDAA0003
+CMD_PROC_MAPS = 0xBDAA0004
 CMD_PROC_CALL = 0xBDAA0006
 CMD_PROC_PROTECT = 0xBDAA0008
 CMD_CONSOLE_NOTIFY = 0xBDDD0004
@@ -35,6 +36,20 @@ OFF_STREAM_CTX = 0xCC64B30
 OFF_ARCHETYPE_MAP = 0xE561800
 OFF_LAST_CHEAT_VEH = 0xA753E4C  # u32 handle
 OFF_WANTED_LEVEL = 0x5EFC  # in player component
+
+# Focus meter (GTA VI "Infinite Focus"). Two natives describe it:
+#   _SET_PED_FOCUS_FRACTION(ped, slot, f)   - clamps f to 0..1, scales by the
+#       slot max and stores the value at sub+0x58.
+#   _MODIFY_INFINITE_TRAIL_VISION(ped, slot, toggle) - the game's own infinite
+#       flag for that slot ("trail vision" is the focus effect). It writes one
+#       byte at sub+0xBA, scrambled against the flags byte at sub+0xBB, and the
+#       meter then never drains. That is what we set.
+#   obj  = lookup(handle)        (native at 0x6C87CB0 calls this same function @ 0x5856F0)
+#   sub  = *(u64*)(obj + 0x70 + slot*8)     slot 0
+OFF_FOCUS_LOOKUP = 0x5856F0
+OFF_FOCUS_SLOTS = 0x70
+OFF_FOCUS_FLAG_OUT = 0xBA
+OFF_FOCUS_FLAGS = 0xBB
 
 # Control block layout (RW page at ctrl_addr):
 #   +0x00 u64 orig_pad    (original scePadReadState pointer)

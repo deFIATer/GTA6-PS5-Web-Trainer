@@ -2,6 +2,28 @@
 
 All notable changes to **GTA VI PS5 Web Trainer** are documented in this file.
 
+## [v1.3.0] - 2026-12-04
+### Added
+- **🎯 Infinite Focus (ELF v1.3.0 & Python Web Trainer)**: New switch in the **Player** tab that keeps the focus meter full.
+  - Sets the game's own per-slot "infinite" flag via the `_MODIFY_INFINITE_TRAIL_VISION(ped, slot, toggle)` native (`0x4FA3C27CD75EC409`, handler `0x6C83470`), reusing the `(ped, slot)` chain of `_SET_PED_FOCUS_FRACTION` (`lookup` @ `0x5856F0` → `*(u64*)(obj + 0x70 + slot*8)`).
+  - Writes the single flag byte at `slot+0xBA`, scrambled against the flags byte at `slot+0xBB`: `r = rol8(bb,3); d = ((on ? 0xFE : 0xFF) << 4) | 0x0F; out = ror8(d, (r|4)&7) ^ r`.
+  - Nothing is written while the ability is active, so the meter never depletes and the camera/effects stay smooth. State is read back from the game on connect and re-applied after respawn.
+  - Verified against a live console: the encoder reproduces the game's stored "off" byte from `+0xBB`, and the C/Python implementations agree for all 256 inputs.
+- **`tools/gen_web_assets.py`**: regenerates `elf_trainer/web_assets.h` from `web/` (`--check` verifies freshness); `elf_trainer/Makefile` now re-bakes it automatically when the UI changes.
+
+### Fixed
+- **Toggle switches no longer flip back on their own (ELF & Python)** — a clicked switch is shown immediately and held for 10 s while the request is in flight, so a status poll already on the wire cannot overwrite it; failures restore the real state.
+- **"`:OFF`" toggles that did nothing on iOS Safari** — the ELF read POST bodies with a single `recv()`, so requests whose body arrived in a second TCP segment lost `{"name": ...}` and the toggle was ignored. Requests are now read to their declared `Content-Length`, and a missing name returns a proper error instead of a no-op.
+- **`__DEFAULT_IP__` appearing in the address box** — the ELF serves `index.html` without substituting the placeholder. The UI now detects it, falls back to `location.hostname`, remembers the last working `ip:port` in `localStorage`, accepts `host:port` input and defaults the port to `744`.
+- **UI appearing frozen during actions** — status polling is skipped while any request is in flight or the tab is hidden (the ELF's HTTP server is single-threaded), with 15 s / 20 s request timeouts and a clear "trainer busy" message.
+- **Stale assets after a payload update** — `Cache-Control: no-store` is sent for pages, assets and API responses (both ELF and Python server), and query strings are stripped before routing.
+- **Base address detection on some consoles** — `ps5dbg.maps()` misparses the server's map entries and could return bogus records, making base detection pick a zero-protection alias of `eboot.bin`. `CMD_PROC_MAPS` is now parsed directly (58-byte entries: `name[32]`, `start`, `end`, `offset`, `u16 prot`).
+- **Mobile taps** — `touch-action: manipulation` on buttons and switch rows.
+
+### Changed
+- **`start_mac_linux.sh`** selects a Python ≥ 3.10 interpreter (macOS `/usr/bin/python3` is too old for `ps5dbg`) and recreates a `.venv` built with an older one.
+- ELF version bumped to **v1.3.0**.
+
 ## [v2.0.0] - 2026-11-28
 ### Added
 - **GitHub Auto-Updater (Python Web Trainer)**:

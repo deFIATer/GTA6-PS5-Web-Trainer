@@ -28,7 +28,7 @@
 #include "web_assets.h"
 
 #define HTTP_PORT 8080
-#define TRAINER_VERSION "ELF v1.2.0"
+#define TRAINER_VERSION "ELF v1.3.0"
 #define PS5DBG_MAGIC 0xFFAABBCCu
 #define CMD_SUCCESS  0x80000000u
 
@@ -66,6 +66,12 @@
 #define OFF_ARCHETYPE_MAP      0xE561800ULL
 #define OFF_LAST_CHEAT_VEH     0xA753E4CULL
 #define OFF_WANTED_LEVEL       0x5EFCULL
+/* Infinite Focus: the slot chain shared by _SET_PED_FOCUS_FRACTION and
+   _MODIFY_INFINITE_TRAIL_VISION (the per-slot "infinite" flag). */
+#define OFF_FOCUS_LOOKUP       0x5856F0ULL
+#define OFF_FOCUS_SLOTS        0x70ULL
+#define OFF_FOCUS_FLAG_OUT     0xBAULL
+#define OFF_FOCUS_FLAGS        0xBBULL
 
 typedef struct {
     int seq;
@@ -91,6 +97,8 @@ typedef struct {
     bool god_mode;
     bool never_wanted;
     bool freeze_time;
+    bool infinite_focus;
+    bool focus_needs_sync;
     bool ps5_notify;
     bool native_patch_on[NATIVE_PATCHES_COUNT];
     bool lektor_enabled;
@@ -690,6 +698,7 @@ static int trainer_connect_locked(const char *ip, int port) {
         }
     }
     G.connected = true;
+    G.focus_needs_sync = true;
     G.last_error[0] = '\0';
     return 0;
 }
@@ -701,6 +710,55 @@ static uint64_t get_ped_and_handle(uint32_t *out_handle) {
     dbg_read(G.sock, G.pid, ped + 0x9C, &h, 4);
     if (out_handle) *out_handle = h;
     return ped;
+}
+
+/* Infinite Focus. Both focus natives resolve the same chain: the ped handle is
+   looked up to a player object (0x5856F0) and the slot's sub-object is
+   *(u64*)(obj + 0x70 + slot*8). _MODIFY_INFINITE_TRAIL_VISION(ped, slot, toggle)
+   then writes one byte at slot+0xBA, scrambled against the flags byte at
+   slot+0xBB:
+       r = rol8(bb, 3);  d = ((on ? 0xFE : 0xFF) << 4) | 0x0F
+       out = ror8(d, (r | 4) & 7) ^ r
+   That byte is the game's own "focus never runs out" state for the slot, so
+   setting it is all we need - nothing has to be written while the meter runs. */
+static uint8_t focus_flag_byte(uint8_t bb, int on) {
+    uint8_t r = (uint8_t)((bb << 3) | (bb >> 5));
+    uint8_t d = (uint8_t)(((on ? 0xFEu : 0xFFu) << 4) | 0x0Fu);
+    uint8_t s = (uint8_t)((r | 4u) & 7u);
+    d = (uint8_t)((d >> s) | (d << (8 - s)));
+    return (uint8_t)(d ^ r);
+}
+
+/* Read back the slot's infinite flag: 1 = on, 0 = off, -1 = not resolvable. */
+static int read_infinite_focus(void) {
+    if (!G.hook_installed || G.sock < 0) return -1;
+    uint32_t h = 0;
+    uint64_t ped = get_ped_and_handle(&h);
+    if (!ped || !h) return -1;
+    uint64_t obj = game_call(G.base + OFF_FOCUS_LOOKUP, (uint64_t)h, 0, 0, 0, 0);
+    if (!obj) return -1;
+    uint64_t sub = 0;
+    if (dbg_read(G.sock, G.pid, obj + OFF_FOCUS_SLOTS, &sub, 8) < 0 || sub < 0x10000) return -1;
+    uint8_t bb = 0, have = 0;
+    if (dbg_read(G.sock, G.pid, sub + OFF_FOCUS_FLAGS, &bb, 1) < 0) return -1;
+    if (dbg_read(G.sock, G.pid, sub + OFF_FOCUS_FLAG_OUT, &have, 1) < 0) return -1;
+    return have == focus_flag_byte(bb, 1) ? 1 : 0;
+}
+
+static void apply_infinite_focus(void) {
+    if (!G.hook_installed || G.sock < 0) return;
+    uint32_t h = 0;
+    uint64_t ped = get_ped_and_handle(&h);
+    if (!ped || !h) return;
+    uint64_t obj = game_call(G.base + OFF_FOCUS_LOOKUP, (uint64_t)h, 0, 0, 0, 0);
+    if (!obj) return;
+    uint64_t sub = 0;
+    if (dbg_read(G.sock, G.pid, obj + OFF_FOCUS_SLOTS, &sub, 8) < 0 || sub < 0x10000) return;
+    uint8_t bb = 0, have = 0;
+    if (dbg_read(G.sock, G.pid, sub + OFF_FOCUS_FLAGS, &bb, 1) < 0) return;
+    if (dbg_read(G.sock, G.pid, sub + OFF_FOCUS_FLAG_OUT, &have, 1) < 0) return;
+    uint8_t want = focus_flag_byte(bb, G.infinite_focus ? 1 : 0);
+    if (have != want) dbg_write(G.sock, G.pid, sub + OFF_FOCUS_FLAG_OUT, &want, 1);
 }
 
 /* ---------- Money Scanner (Dedicated TCP Channel in C) ---------- */
@@ -1007,7 +1065,14 @@ static void *bg_thread_fn(void *arg) {
                 dbg_notify("Auto-connected to GTA VI!");
             }
         }
-        if (G.connected && G.hook_installed && (G.god_mode || G.never_wanted || G.freeze_time)) {
+        if (G.connected && G.hook_installed && (G.focus_needs_sync || G.god_mode || G.never_wanted || G.freeze_time || G.infinite_focus)) {
+            if (G.focus_needs_sync) {
+                int v = read_infinite_focus();
+                if (v >= 0) {
+                    G.infinite_focus = (v == 1);
+                    G.focus_needs_sync = false;
+                }
+            }
             if (G.god_mode) {
                 uint32_t h = 0;
                 uint64_t ped = get_ped_and_handle(&h);
@@ -1025,6 +1090,9 @@ static void *bg_thread_fn(void *arg) {
             }
             if (G.freeze_time && (tick % 2 == 0)) {
                 game_call(G.base + OFF_CLOCK_SET_TIME, (uint64_t)G.frozen_h, (uint64_t)G.frozen_m, 0, 0, 0);
+            }
+            if (G.infinite_focus) {
+                apply_infinite_focus();
             }
         }
         if (G.connected && strcmp(G.money_mode, "auto_watching") == 0 && G.money_watch_cnt > 0 && (tick % 6 == 0)) {
@@ -1212,7 +1280,7 @@ static void build_status_json(char *buf, size_t sz) {
         "{\"connected\":%s,\"version_ok\":%s,\"pid\":%d,\"titleid\":\"PPSA38500\",\"app_ver\":\"01.002.001\","
         "\"trainer_version\":\"%s\",\"is_elf\":true,"
         "\"fw\":\"PS5\",\"kstuff\":true,\"etahen\":true,\"hook\":%s,\"in_vehicle\":%s,"
-        "\"god_mode\":%s,\"never_wanted\":%s,\"freeze_time\":%s,\"ps5_notify\":%s,"
+        "\"god_mode\":%s,\"never_wanted\":%s,\"freeze_time\":%s,\"infinite_focus\":%s,\"ps5_notify\":%s,"
         "\"unlimited_health\":%s,\"unlimited_stamina\":%s,\"infinite_ammo\":%s,"
         "\"max_relationship\":%s,\"max_criminal_profile\":%s,"
         "\"frozen_time\":\"%02d:%02d\",\"hour\":%d,\"minute\":%d,\"wanted\":%d,"
@@ -1227,6 +1295,7 @@ static void build_status_json(char *buf, size_t sz) {
         G.god_mode ? "true" : "false",
         G.never_wanted ? "true" : "false",
         G.freeze_time ? "true" : "false",
+        G.infinite_focus ? "true" : "false",
         G.ps5_notify ? "true" : "false",
         G.native_patch_on[0] ? "true" : "false",
         G.native_patch_on[1] ? "true" : "false",
@@ -1258,10 +1327,33 @@ static void build_status_json(char *buf, size_t sz) {
 static void http_send(int fd, int code, const char *ct, const void *body, size_t len) {
     char hdr[512];
     int hlen = snprintf(hdr, sizeof(hdr),
-        "HTTP/1.1 %d OK\r\nContent-Type: %s\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 %d OK\r\nContent-Type: %s\r\nContent-Length: %zu\r\n"
+        "Cache-Control: no-store\r\nConnection: close\r\n\r\n",
         code, ct, len);
     send_all(fd, hdr, (size_t)hlen);
     if (len > 0 && body) send_all(fd, body, len);
+}
+
+/* Read one complete request: headers plus the declared Content-Length body.
+   A single recv() truncated POSTs that arrive in two TCP segments (routine on
+   iOS Safari), which left the JSON body empty — /api/toggle then saw no name
+   and answered " :OFF" while doing nothing. */
+static size_t http_read_request(int fd, char *buf, size_t cap) {
+    size_t used = 0;
+    for (;;) {
+        if (used + 1 >= cap) break;
+        ssize_t n = recv(fd, buf + used, cap - 1 - used, 0);
+        if (n <= 0) break;
+        used += (size_t)n;
+        buf[used] = '\0';
+        const char *hdr_end = strstr(buf, "\r\n\r\n");
+        if (!hdr_end) continue;              /* headers still arriving */
+        size_t need = (size_t)(hdr_end + 4 - buf);
+        const char *cl = strcasestr(buf, "\r\ncontent-length:");
+        if (cl && cl < hdr_end) need += (size_t)strtoul(cl + 17, NULL, 10);
+        if (used >= need) break;
+    }
+    return used;
 }
 
 static void handle_client(int cfd) {
@@ -1269,9 +1361,8 @@ static void handle_client(int cfd) {
     setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &ctv, sizeof(ctv));
     setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &ctv, sizeof(ctv));
     char req[8192];
-    ssize_t n = recv(cfd, req, sizeof(req) - 1, 0);
-    if (n <= 0) { close(cfd); return; }
-    req[n] = '\0';
+    size_t got = http_read_request(cfd, req, sizeof(req));
+    if (got == 0) { close(cfd); return; }
 
     char method[16] = {0}, path[256] = {0};
     sscanf(req, "%15s %255s", method, path);
@@ -1422,11 +1513,19 @@ static void handle_client(int cfd) {
     } else if (strcmp(path, "/api/toggle") == 0) {
         char name[64] = {0};
         int en = 0;
-        json_get_str(body, "name", name, sizeof(name));
+        if (!json_get_str(body, "name", name, sizeof(name)) || !name[0]) {
+            ok = false;
+            snprintf(msg, sizeof(msg), "Bad request: missing toggle name");
+            goto toggle_done;
+        }
         json_get_int(body, "enabled", &en);
         if (strcmp(name, "god_mode") == 0) G.god_mode = (en != 0);
         else if (strcmp(name, "never_wanted") == 0) G.never_wanted = (en != 0);
         else if (strcmp(name, "freeze_time") == 0) G.freeze_time = (en != 0);
+        else if (strcmp(name, "infinite_focus") == 0) {
+            G.infinite_focus = (en != 0);
+            apply_infinite_focus();
+        }
         else if (strcmp(name, "ps5_notify") == 0) G.ps5_notify = (en != 0);
         else if (strcmp(name, "lektor_enabled") == 0) G.lektor_enabled = (en != 0);
         else if (strcmp(name, "lektor_read_speaker") == 0) G.lektor_read_speaker = (en != 0);

@@ -36,6 +36,7 @@ const I18N = {
     btn_heal: "❤️ Heal", btn_armor: "🛡️ Armor", btn_repair: "🔧 Repair",
     protection_bg: "Protection (Background)", god_mode_sub: "Auto-Heal + Auto-Repair vehicle every 0.25s",
     never_wanted_sub: "Automatically clears police wanted stars",
+    focus_lbl: "🎯 Infinite Focus", focus_sub: "Sets the game's own infinite-focus flag",
     ps5_notify_lbl: "🔔 PS5 Notifications", ps5_notify_sub: "Shows action toasts on your TV screen",
     native_patches_title: "Native Game Patches (eboot.bin)",
     np_health: "🛡️ Unlimited Health (Native)", np_health_sub: "Prevents nonlethal health loss natively",
@@ -78,6 +79,7 @@ const I18N = {
     btn_heal: "❤️ Heal", btn_armor: "🛡️ Pancerz", btn_repair: "🔧 Auto",
     protection_bg: "Ochrona (w tle)", god_mode_sub: "Auto-Heal + Auto-Naprawa pojazdu co 0.25s",
     never_wanted_sub: "Automatycznie zeruje gwiazdki policji",
+    focus_lbl: "🎯 Nieskończony Focus", focus_sub: "Ustawia flagę nieskończonego focusu w grze",
     ps5_notify_lbl: "🔔 Powiadomienia na PS5", ps5_notify_sub: "Wyświetla akcje w rogu ekranu telewizora",
     native_patches_title: "Natywne patche gry (eboot.bin)",
     np_health: "🛡️ Nieskończone Zdrowie (Natywne)", np_health_sub: "Blokuje utratę HP natywnie w kodzie gry",
@@ -153,11 +155,42 @@ function toggleLang() {
 
 let state = {
   god_mode: false, never_wanted: false, freeze_time: false, ps5_notify: true,
+  infinite_focus: false,
+  unlimited_health: false, unlimited_stamina: false, infinite_ammo: false,
+  max_relationship: false, max_criminal_profile: false,
   lektor_enabled: false, lektor_mac_say: true, lektor_read_speaker: false,
 };
 let browserSpeech = false;
 let lastSpokenSeq = 0;
 let toastTimer = null;
+
+/* Toggle bookkeeping. A click is shown immediately and kept while the request is in
+   flight, so a status poll that was already on the wire cannot flip the switch back. */
+const SWITCH_IDS = {
+  god_mode: "sw-gm", never_wanted: "sw-nw", ps5_notify: "sw-ntf", infinite_focus: "sw-focus",
+  unlimited_health: "sw-n-hp", unlimited_stamina: "sw-n-stam", infinite_ammo: "sw-n-ammo",
+  max_relationship: "sw-n-rel", max_criminal_profile: "sw-n-crim", freeze_time: "sw-ft",
+  lektor_enabled: "sw-lek", lektor_mac_say: "sw-macsay", lektor_read_speaker: "sw-spk",
+};
+const pendingToggles = {};
+const PENDING_TOGGLE_MS = 10000;
+let inFlight = 0;
+let statusBusy = false;
+
+function renderSwitch(name, on) {
+  const el = document.getElementById(SWITCH_IDS[name]);
+  if (el) el.classList.toggle("on", !!on);
+}
+
+function syncToggle(name, serverValue) {
+  const p = pendingToggles[name];
+  if (p) {
+    if (Date.now() - p.ts < PENDING_TOGGLE_MS) { renderSwitch(name, p.value); return; }
+    delete pendingToggles[name];
+  }
+  state[name] = !!serverValue;
+  renderSwitch(name, state[name]);
+}
 
 /* Theme toggle following modern-web-guidance (2-state system-aware override) */
 const themeMeta = document.querySelector('meta[name="color-scheme"]');
@@ -234,12 +267,17 @@ function addLog(msg, cls="") {
   el.prepend(line);
 }
 
-async function callApi(url, body=null, silent=false) {
+async function callApi(url, body=null, silent=false, timeoutMs=15000) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  inFlight++;
   try {
     const res = await fetch(url, {
       method: body === null && url === "/api/status" ? "GET" : "POST",
       headers: { "Content-Type": "application/json" },
       body: body === null ? "{}" : JSON.stringify(body),
+      cache: "no-store",
+      signal: ctrl.signal,
     });
     const data = await res.json();
     if (!res.ok || data.error) {
@@ -255,20 +293,32 @@ async function callApi(url, body=null, silent=false) {
     if (data.status) applyStatus(data.status);
     return data;
   } catch (e) {
-    addLog(t("Network error: ", "Błąd sieci: ") + e, "log-err");
-    if (!silent) showToast(t("Network error", "Błąd sieci"), "err");
+    const msg = e && e.name === "AbortError"
+      ? t("PS5 did not answer in time (trainer busy? try again)", "PS5 nie odpowiedział na czas (trainer zajęty? spróbuj ponownie)")
+      : t("Network error: ", "Błąd sieci: ") + e;
+    addLog(msg, "log-err");
+    if (!silent) showToast(msg, "err");
     return null;
+  } finally {
+    clearTimeout(timer);
+    inFlight--;
   }
 }
 
 function applyStatus(s) {
-  state.god_mode = !!s.god_mode;
-  state.never_wanted = !!s.never_wanted;
-  state.freeze_time = !!s.freeze_time;
-  state.ps5_notify = s.ps5_notify !== false;
-  state.lektor_enabled = !!s.lektor_enabled;
-  state.lektor_mac_say = s.lektor_mac_say !== false;
-  state.lektor_read_speaker = !!s.lektor_read_speaker;
+  syncToggle("god_mode", s.god_mode);
+  syncToggle("never_wanted", s.never_wanted);
+  syncToggle("freeze_time", s.freeze_time);
+  syncToggle("infinite_focus", s.infinite_focus);
+  syncToggle("ps5_notify", s.ps5_notify !== false);
+  syncToggle("unlimited_health", s.unlimited_health);
+  syncToggle("unlimited_stamina", s.unlimited_stamina);
+  syncToggle("infinite_ammo", s.infinite_ammo);
+  syncToggle("max_relationship", s.max_relationship);
+  syncToggle("max_criminal_profile", s.max_criminal_profile);
+  syncToggle("lektor_enabled", s.lektor_enabled);
+  syncToggle("lektor_mac_say", s.lektor_mac_say !== false);
+  syncToggle("lektor_read_speaker", s.lektor_read_speaker);
 
   const b = document.getElementById("badge");
   const ps5Badge = document.getElementById("ps5-conn-badge");
@@ -317,19 +367,8 @@ function applyStatus(s) {
     ? `${s.hook ? "Hook OK" : t("none", "brak")} · ${s.in_vehicle ? t("In Vehicle", "W aucie") : t("On Foot", "Pieszo")}`
     : "—";
 
-  document.getElementById("sw-gm").classList.toggle("on", state.god_mode);
-  document.getElementById("sw-nw").classList.toggle("on", state.never_wanted);
-  document.getElementById("sw-ntf").classList.toggle("on", state.ps5_notify);
-  document.getElementById("sw-n-hp").classList.toggle("on", !!state.unlimited_health);
-  document.getElementById("sw-n-stam").classList.toggle("on", !!state.unlimited_stamina);
-  document.getElementById("sw-n-ammo").classList.toggle("on", !!state.infinite_ammo);
-  document.getElementById("sw-n-rel").classList.toggle("on", !!state.max_relationship);
-  document.getElementById("sw-n-crim").classList.toggle("on", !!state.max_criminal_profile);
-  document.getElementById("sw-ft").classList.toggle("on", state.freeze_time);
-  document.getElementById("sw-lek").classList.toggle("on", state.lektor_enabled);
-  document.getElementById("sw-macsay").classList.toggle("on", state.lektor_mac_say);
+  for (const name in SWITCH_IDS) renderSwitch(name, state[name]);
   document.getElementById("sw-webtts").classList.toggle("on", browserSpeech);
-  document.getElementById("sw-spk").classList.toggle("on", state.lektor_read_speaker);
 
   const lb = document.getElementById("lektor-badge");
   lb.textContent = state.lektor_enabled ? t("● Listening", "● Nasłuch aktywny") : t("Disabled", "Wyłączony");
@@ -425,11 +464,44 @@ function applyStatus(s) {
   }
 }
 
+/* The ELF serves index.html without substituting __DEFAULT_IP__ (only the Python
+   server does), so fall back to the host we were loaded from and remember the
+   last working target. */
+function initIpField() {
+  const ipEl = document.getElementById("ip");
+  const portEl = document.getElementById("port");
+  if (!ipEl) return;
+  let saved = null;
+  try { saved = JSON.parse(localStorage.getItem("gta6-target") || "null"); } catch (e) { saved = null; }
+  let ip = (ipEl.value || "").trim();
+  if (ip.indexOf("__DEFAULT_IP__") >= 0) ip = "";
+  if (saved && saved.ip) ip = saved.ip;
+  if (!ip) ip = location.hostname || "127.0.0.1";
+  ipEl.value = ip;
+  if (saved && saved.port && portEl) portEl.value = saved.port;
+  /* __DEFAULT_PORT__ is not valid for <input type="number">, so the ELF page
+     arrives with an empty port field. */
+  if (portEl && !parseInt(portEl.value, 10)) portEl.value = 744;
+}
+
 async function doConnect() {
-  const ip = document.getElementById("ip").value.trim();
-  const port = parseInt(document.getElementById("port").value, 10) || 744;
+  const ipEl = document.getElementById("ip");
+  const portEl = document.getElementById("port");
+  let ip = ipEl.value.trim().replace(/^https?:\/\//i, "").replace(/\/+$/, "");
+  let port = parseInt(portEl.value, 10) || 744;
+  const m = ip.match(/^(\d{1,3}(?:\.\d{1,3}){3})(?::(\d+))?$/);
+  if (m) { ip = m[1]; if (m[2]) { port = parseInt(m[2], 10); portEl.value = port; } }
+  if (!ip || ip.indexOf("__DEFAULT_IP__") >= 0) {
+    showToast(t("Enter the PS5 IP address first", "Najpierw wpisz adres IP konsoli PS5"), "err");
+    ipEl.focus();
+    return;
+  }
+  ipEl.value = ip;
   showToast(t(`Connecting to ${ip}...`, `Łączenie z ${ip}...`));
-  await callApi("/api/connect", { ip, port });
+  const data = await callApi("/api/connect", { ip, port }, false, 20000);
+  if (data && data.status && data.status.connected) {
+    try { localStorage.setItem("gta6-target", JSON.stringify({ ip, port })); } catch (e) {}
+  }
 }
 
 async function doDisconnect() {
@@ -448,10 +520,17 @@ async function doStopElf() {
 }
 
 async function refreshStatus() {
+  /* Never poll while an action is pending: on the ELF the HTTP server is
+     single-threaded, so a spawn blocks everything for seconds. */
+  if (statusBusy || inFlight > 0 || document.hidden) return;
+  statusBusy = true;
   try {
-    const res = await fetch("/api/status");
-    applyStatus(await res.json());
-  } catch (e) {}
+    const res = await fetch("/api/status", { cache: "no-store" });
+    if (res.ok) applyStatus(await res.json());
+  } catch (e) {
+  } finally {
+    statusBusy = false;
+  }
 }
 
 function toggleBrowserSpeech() {
@@ -505,8 +584,20 @@ function setTime() {
   callApi("/api/time", { hour, minute });
 }
 
-function toggleOpt(name) {
-  callApi("/api/toggle", { name, enabled: !state[name] });
+async function toggleOpt(name) {
+  const target = !state[name];
+  pendingToggles[name] = { value: target, ts: Date.now() };
+  state[name] = target;
+  renderSwitch(name, target);
+  const data = await callApi("/api/toggle", { name, enabled: target });
+  delete pendingToggles[name];
+  if (data && data.status) {
+    applyStatus(data.status);
+  } else {
+    state[name] = !target;            /* request never landed — put the switch back */
+    renderSwitch(name, state[name]);
+    refreshStatus();
+  }
 }
 
 function spawnVeh(name) {
@@ -643,6 +734,7 @@ function renderVehicles() {
 
 async function init() {
   applyLang();
+  initIpField();
   switchTab(currentView);
   const res = await fetch("/api/vehicles");
   const data = await res.json();
@@ -660,7 +752,7 @@ async function init() {
   renderCategories();
   renderVehicles();
   refreshStatus();
-  setInterval(refreshStatus, 1500);
+  setInterval(refreshStatus, 2000);
 }
 init();
 

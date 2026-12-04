@@ -72,6 +72,15 @@ def make_handler(trainer: PS5Trainer, default_ip: str, default_port: int):
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _send_asset(self, code: int, ctype: str, raw: bytes) -> None:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(raw)
 
@@ -81,40 +90,21 @@ def make_handler(trainer: PS5Trainer, default_ip: str, default_port: int):
             return json.loads(raw.decode("utf-8") or "{}")
 
         def do_GET(self) -> None:
+            self.path = self.path.split("?")[0]
             if self.path in ("/", "/index.html"):
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(page_bytes)))
-                self.end_headers()
-                self.wfile.write(page_bytes)
+                self._send_asset(200, "text/html; charset=utf-8", page_bytes)
                 return
             if self.path == "/styles.css":
-                self.send_response(200)
-                self.send_header("Content-Type", "text/css; charset=utf-8")
-                self.send_header("Content-Length", str(len(css_bytes)))
-                self.end_headers()
-                self.wfile.write(css_bytes)
+                self._send_asset(200, "text/css; charset=utf-8", css_bytes)
                 return
             if self.path == "/app.js":
-                self.send_response(200)
-                self.send_header("Content-Type", "application/javascript; charset=utf-8")
-                self.send_header("Content-Length", str(len(js_bytes)))
-                self.end_headers()
-                self.wfile.write(js_bytes)
+                self._send_asset(200, "application/javascript; charset=utf-8", js_bytes)
                 return
             if self.path == "/manifest.json":
-                self.send_response(200)
-                self.send_header("Content-Type", "application/manifest+json; charset=utf-8")
-                self.send_header("Content-Length", str(len(MANIFEST_JSON)))
-                self.end_headers()
-                self.wfile.write(MANIFEST_JSON)
+                self._send_asset(200, "application/manifest+json; charset=utf-8", MANIFEST_JSON)
                 return
             if self.path == "/icon.svg":
-                self.send_response(200)
-                self.send_header("Content-Type", "image/svg+xml")
-                self.send_header("Content-Length", str(len(ICON_SVG)))
-                self.end_headers()
-                self.wfile.write(ICON_SVG)
+                self._send_asset(200, "image/svg+xml", ICON_SVG)
                 return
             if self.path == "/api/status":
                 self._send_json(200, trainer.status())
@@ -132,6 +122,7 @@ def make_handler(trainer: PS5Trainer, default_ip: str, default_port: int):
             self._send_json(404, {"error": "Not found"})
 
         def do_POST(self) -> None:
+            self.path = self.path.split("?")[0]
             try:
                 body = self._read_json()
                 if self.path == "/api/connect":
