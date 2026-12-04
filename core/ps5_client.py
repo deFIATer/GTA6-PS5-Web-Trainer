@@ -19,6 +19,7 @@ from .patches import NATIVE_PATCHES
 from .constants import (
     CMD_CONSOLE_NOTIFY,
     CMD_PROC_CALL,
+    CMD_PROC_MAPS,
     CMD_PROC_PROTECT,
     CMD_PROC_WRITE,
     OFF_CHEAT_HEAL_REPAIR,
@@ -27,6 +28,10 @@ from .constants import (
     OFF_CHEAT_WANTED_UP,
     OFF_CHEAT_WEATHER,
     OFF_CLOCK_SET_TIME,
+    OFF_FOCUS_FLAG_OUT,
+    OFF_FOCUS_FLAGS,
+    OFF_FOCUS_LOOKUP,
+    OFF_FOCUS_SLOTS,
     OFF_GAME_CLOCK,
     OFF_GET_PLAYER_COMP,
     OFF_GOT_PAD_READ_STATE,
@@ -112,6 +117,7 @@ class PS5Trainer(VehiclesMixin, MoneyMixin, SubtitlesMixin):
         self.god_mode: bool = False
         self.never_wanted: bool = False
         self.freeze_time: bool = False
+        self.infinite_focus: bool = False
         self.ps5_notify: bool = True
         self.native_patches: dict[str, bool] = {k: False for k in NATIVE_PATCHES}
         self.frozen_h: int = 12
@@ -340,16 +346,16 @@ class PS5Trainer(VehiclesMixin, MoneyMixin, SubtitlesMixin):
         hook_addr = self.ps5.alloc(self.pid, 0x4000)
 
         # Initialize control block (orig_pad, state=0, tick_count=0)
-        self._proc_write(ctrl_addr, struct.pack("<QII", orig, 0, 0) + b"\x00" * 0x50)
+        self._proc_write(ctrl_addr, struct.pack("<QII", orig, 0, 0) + b"\x00" * 0x60)
 
         # Write hook shellcode and mark RX if not already executable
         code = build_pad_hook(ctrl_addr)
         self._proc_write(hook_addr, code)
         hook_map = next(
-            (m for m in self.ps5.maps(self.pid) if m.start <= hook_addr < m.end),
+            (m for m in self._proc_maps(self.pid) if m[1] <= hook_addr < m[2]),
             None,
         )
-        if not hook_map or not (hook_map.prot & 4):
+        if not hook_map or not (hook_map[3] & 4):
             try:
                 self._proc_protect(hook_addr, 0x4000, 5)  # PROT_READ | PROT_EXEC
             except Exception:
@@ -394,6 +400,36 @@ class PS5Trainer(VehiclesMixin, MoneyMixin, SubtitlesMixin):
         assert self.ps5 is not None
         return struct.unpack("<I", self.ps5.read(self.pid, addr, 4))[0]
 
+    def _proc_maps(self, pid: int) -> list[tuple[str, int, int, int]]:
+        """CMD_PROC_MAPS with the server's real entry layout.
+
+        ps5dbg's maps() misparses this (name[32], start, end, offset, u16 prot);
+        on a live PS5 it returns a handful of bogus entries, which used to make
+        base detection pick a zero-protection alias of the image.
+        """
+        assert self.ps5 is not None
+        conn = self.ps5.connection
+        conn.send_request(CMD_PROC_MAPS, struct.pack("<I", pid))
+        expect_success(conn, context="CMD_PROC_MAPS")
+        count = struct.unpack("<I", conn.recv_exact(4))[0]
+        out: list[tuple[str, int, int, int]] = []
+        for _ in range(count):
+            raw = conn.recv_exact(58)
+            name = raw[:32].split(b"\x00")[0].decode("utf-8", "replace")
+            start, end, _off = struct.unpack_from("<QQQ", raw, 32)
+            prot = struct.unpack_from("<H", raw, 56)[0]
+            out.append((name, start, end, prot))
+        return out
+
+    def _find_base(self, pid: int) -> int:
+        maps = self._proc_maps(pid)
+        exec_maps = [m for m in maps if (m[3] & 4) and "executable" in m[0].lower()]
+        if not exec_maps:
+            exec_maps = [m for m in maps if "eboot" in m[0].lower() and m[1] < 0x100000000]
+        if not exec_maps:
+            raise RuntimeError("Nie znaleziono segmentu eboot.bin w mapach procesu.")
+        return min(m[1] for m in exec_maps)
+
     def _read_i32(self, addr: int) -> int:
         assert self.ps5 is not None
         return struct.unpack("<i", self.ps5.read(self.pid, addr, 4))[0]
@@ -401,6 +437,54 @@ class PS5Trainer(VehiclesMixin, MoneyMixin, SubtitlesMixin):
     def _read_u64(self, addr: int) -> int:
         assert self.ps5 is not None
         return struct.unpack("<Q", self.ps5.read(self.pid, addr, 8))[0]
+
+    # --- Infinite Focus -------------------------------------------------
+    # _MODIFY_INFINITE_TRAIL_VISION(ped, slot, toggle) is the game's own per-slot
+    # "infinite" flag (trail vision is the internal name for the focus effect).
+    # It writes one byte at slot+0xBA, scrambled against the flags byte at
+    # slot+0xBB:
+    #     r = rol8(bb, 3); d = ((on ? 0xFE : 0xFF) << 4) | 0x0F
+    #     out = ror8(d, (r | 4) & 7) ^ r
+    # Setting it stops the drain at the source, so nothing has to be written
+    # while the ability is running.
+
+    def _focus_slot(self) -> int:
+        ped, handle = self._get_ped_and_handle()
+        if not ped or not handle:
+            return 0
+        obj = self._game_call(self.base + OFF_FOCUS_LOOKUP, handle)
+        if not obj:
+            return 0
+        return self._read_u64(obj + OFF_FOCUS_SLOTS)
+
+    @staticmethod
+    def _focus_flag(bb: int, on: bool) -> int:
+        r = ((bb << 3) | (bb >> 5)) & 0xFF
+        d = ((((0xFE if on else 0xFF) << 4) & 0xFF) | 0x0F)
+        s = (r | 4) & 7
+        return ((((d >> s) | (d << (8 - s))) & 0xFF) ^ r)
+
+    def _apply_infinite_focus(self) -> None:
+        """Set or clear the game's own infinite flag for the focus slot."""
+        assert self.ps5 is not None
+        sub = self._focus_slot()
+        if not sub:
+            return
+        bb = self.ps5.read(self.pid, sub + OFF_FOCUS_FLAGS, 1)[0]
+        want = self._focus_flag(bb, self.infinite_focus)
+        have = self.ps5.read(self.pid, sub + OFF_FOCUS_FLAG_OUT, 1)[0]
+        if have != want:
+            self._proc_write(sub + OFF_FOCUS_FLAG_OUT, bytes([want]))
+
+    def _read_infinite_focus(self) -> bool:
+        """Reflect the game's current infinite flag so the UI shows the truth."""
+        assert self.ps5 is not None
+        sub = self._focus_slot()
+        if not sub:
+            return False
+        bb = self.ps5.read(self.pid, sub + OFF_FOCUS_FLAGS, 1)[0]
+        have = self.ps5.read(self.pid, sub + OFF_FOCUS_FLAG_OUT, 1)[0]
+        return have == self._focus_flag(bb, True)
 
     def disconnect(self) -> None:
         with self.lock:
@@ -466,18 +550,7 @@ class PS5Trainer(VehiclesMixin, MoneyMixin, SubtitlesMixin):
                 self.titleid = "PPSA38500?"
                 self.app_ver = "unknown"
 
-            maps = ps5.maps(self.pid)
-            eboot_maps = [
-                m
-                for m in maps
-                if (
-                    "eboot" in m.name.lower()
-                    or ("executable" in m.name.lower() and m.start < 0x100000000)
-                )
-            ]
-            if not eboot_maps:
-                raise RuntimeError("Nie znaleziono segmentu eboot.bin w mapach procesu.")
-            self.base = min(m.start for m in eboot_maps)
+            self.base = self._find_base(self.pid)
 
             # Verify CheatTable pointers match PPSA38500 01.002.001
             table_bytes = ps5.read(self.pid, self.base + OFF_CHEAT_TABLE, 16 * 8)
@@ -491,6 +564,10 @@ class PS5Trainer(VehiclesMixin, MoneyMixin, SubtitlesMixin):
 
             if self.version_ok:
                 self._install_pad_hook()
+                try:
+                    self.infinite_focus = self._read_infinite_focus()
+                except Exception:
+                    pass
                 self._log(
                     f"Connected PID={self.pid} {self.titleid} {self.app_ver} FW={self.fw_str} "
                     f"base={self.base:#x} hook={self.hook_installed}"
@@ -548,6 +625,7 @@ class PS5Trainer(VehiclesMixin, MoneyMixin, SubtitlesMixin):
                 "god_mode": self.god_mode,
                 "never_wanted": self.never_wanted,
                 "freeze_time": self.freeze_time,
+                "infinite_focus": self.infinite_focus,
                 "ps5_notify": self.ps5_notify,
                 "unlimited_health": self.native_patches["unlimited_health"],
                 "unlimited_stamina": self.native_patches["unlimited_stamina"],
@@ -594,6 +672,7 @@ class PS5Trainer(VehiclesMixin, MoneyMixin, SubtitlesMixin):
                 "god_mode": self.god_mode,
                 "never_wanted": self.never_wanted,
                 "freeze_time": self.freeze_time,
+                "infinite_focus": self.infinite_focus,
                 "ps5_notify": self.ps5_notify,
                 "unlimited_health": self.native_patches["unlimited_health"],
                 "unlimited_stamina": self.native_patches["unlimited_stamina"],
@@ -771,6 +850,14 @@ class PS5Trainer(VehiclesMixin, MoneyMixin, SubtitlesMixin):
                 return (
                     f"Freeze Time: {'WŁĄCZONE (' + f'{self.frozen_h:02d}:{self.frozen_m:02d})' if enabled else 'WYŁĄCZONE'}"
                 )
+            if name == "infinite_focus":
+                self.infinite_focus = enabled
+                if self.ps5 and self.hook_installed:
+                    try:
+                        self._apply_infinite_focus()
+                    except Exception:
+                        pass
+                return f"Infinite Focus: {'ON' if enabled else 'OFF'}"
             if name in NATIVE_PATCHES:
                 self._require_ready()
                 pdef = NATIVE_PATCHES[name]
@@ -797,7 +884,7 @@ class PS5Trainer(VehiclesMixin, MoneyMixin, SubtitlesMixin):
         while not self._stop_event.is_set():
             time.sleep(0.25)
             watching_money = self.money_mode == "auto_watching" and bool(self.money_watch_baseline)
-            if not (self.god_mode or self.never_wanted or self.freeze_time or watching_money):
+            if not (self.god_mode or self.never_wanted or self.freeze_time or self.infinite_focus or watching_money):
                 continue
             with self.lock:
                 if self.ps5 is None or not self.version_ok or not self.hook_installed:
@@ -825,6 +912,8 @@ class PS5Trainer(VehiclesMixin, MoneyMixin, SubtitlesMixin):
                         self._game_call(
                             self.base + OFF_CLOCK_SET_TIME, self.frozen_h, self.frozen_m, 0
                         )
+                    if self.infinite_focus:
+                        self._apply_infinite_focus()
                     if (
                         self.money_mode == "auto_watching"
                         and self.money_watch_baseline

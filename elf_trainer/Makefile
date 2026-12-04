@@ -8,6 +8,10 @@ LDFLAGS := -pthread -lSceIpmi -lSceAppInstUtil -lSceUserService -lSceSystemServi
 
 all: $(ELF)
 
+# The UI is compiled into the payload; re-bake it whenever web/ changes.
+web_assets.h: ../web/index.html ../web/styles.css ../web/app.js ../tools/gen_web_assets.py
+	python3 ../tools/gen_web_assets.py
+
 $(ELF): main.c web_assets.h vehicles_data.h tile_assets.h native_patches.h
 	$(CC) $(CFLAGS) -o $@ main.c $(LDFLAGS)
 

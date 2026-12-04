@@ -95,6 +95,13 @@ try {
             </div>
             <div id="sw-nw" class="switch"></div>
           </div>
+          <div class="switch-row" onclick="toggleOpt('infinite_focus')">
+            <div>
+              <div class="switch-label" data-i18n="focus_lbl">🎯 Infinite Focus</div>
+              <div class="switch-sub" data-i18n="focus_sub">Sets the game's own infinite-focus flag</div>
+            </div>
+            <div id="sw-focus" class="switch"></div>
+          </div>
           <div class="switch-row" onclick="toggleOpt('ps5_notify')">
             <div>
               <div class="switch-label" data-i18n="ps5_notify_lbl">🔔 PS5 Notifications</div>
@@ -237,7 +244,7 @@ try {
             <span id="ps5-conn-badge" class="pill" style="cursor:default" data-i18n="disconnected">Disconnected</span>
           </div>
           <div id="ps5-conn-form" class="row" style="margin-bottom:8px">
-            <input id="ip" type="text" value="__DEFAULT_IP__" placeholder="PS5 IP" aria-label="PS5 IP address" />
+            <input id="ip" type="text" inputmode="decimal" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" value="__DEFAULT_IP__" placeholder="PS5 IP" aria-label="PS5 IP address" />
             <input id="port" type="number" value="__DEFAULT_PORT__" style="width:92px;flex:0 0 92px" aria-label="PS5Debug-NG port" />
           </div>
           <div id="ps5-conn-actions" class="grid-2">

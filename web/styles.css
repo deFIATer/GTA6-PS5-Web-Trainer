@@ -127,7 +127,7 @@
     overscroll-behavior-y: none;
   }
   h1, h2, h3 { text-wrap: balance; }
-  :where(button, input) { min-block-size: var(--target-size); }
+  :where(button, input) { min-block-size: var(--target-size); touch-action: manipulation; }
 
   /* Theme toggle icon visibility without JS classes */
   .theme-icon-light { display: none; }
@@ -253,6 +253,7 @@
   .switch-row {
     display: flex; align-items: center; justify-content: space-between; gap: 12px;
     padding: 11px 2px; border-bottom: 1px solid var(--border); cursor: pointer;
+    touch-action: manipulation; -webkit-tap-highlight-color: transparent;
   }
   .switch-row:last-child { border-bottom: none; padding-bottom: 2px; }
   .switch-label { font-size: 14px; font-weight: 700; }

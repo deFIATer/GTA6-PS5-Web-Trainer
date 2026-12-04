@@ -23,6 +23,7 @@ You can pick whichever method fits your setup best — all 3 are included in thi
 - **GitHub Auto-Updater (Python Web Trainer)**: Checks GitHub on startup and prompts in English before updating to the latest version (supports `git` clones & ZIP downloads; skip with `--no-update-check`).
 - **Player** *(Recommended)*:
   - All-in-One (Heal + Armor + Repair), separate Heal / Armor / Repair, **God Mode** (auto-heal & auto-repair), **Never Wanted**, Wanted Level `0–5` & `+/-1`, **PS5 On-Screen Notifications** (3s paced dedicated TCP channel).
+  - **🎯 Infinite Focus** — sets the game's own per-slot "infinite" flag (`_MODIFY_INFINITE_TRAIL_VISION`), so the focus meter stops draining at the source. Nothing is written while you play. See [Infinite Focus](#-infinite-focus) below.
   - **5 Native `eboot.bin` Patches** (toggleable ON/OFF safely): **Unlimited Health (Native)**, **Unlimited Stamina**, **Infinite Ammo**, **Max Relationship**, **Max Criminal Profile**.
 - **Vehicles (252)** *(Recommended)*: Verified against live PS5 `ArchetypeMap`, categorized using GTA Fandom Wiki names, instant search, persistent **⭐ Favorites**, Quick Spawn, and **Available in Game Only** live filter.
 - **World** *(Recommended)*: Time presets (Morning `08:00`, Noon `12:00`, Sunset `19:00`, Midnight `00:00`), custom time, **Freeze Time**.
@@ -33,6 +34,41 @@ You can pick whichever method fits your setup best — all 3 are included in thi
 > [!WARNING]
 > **Important — Vehicle Spawn Cheats in `PPSA38500_01.002.001.json`**:  
 > Toggle a `Spawn: ...` cheat **ON**, wait **~3 seconds** for the vehicle to appear, and **immediately toggle it back OFF before getting into the vehicle**. Entering a vehicle while a Spawn cheat is still active can cause an error and freeze the game!
+
+---
+
+## 🎯 Infinite Focus
+
+The **Player** tab has an **Infinite Focus** switch that keeps the focus meter full while the ability is in use.
+
+It does **not** refill the meter from outside the game. The game exposes `_MODIFY_INFINITE_TRAIL_VISION(ped, slot, toggle)` (hash `0x4FA3C27CD75EC409`), the per-slot "infinite" state behind the game's own **Unlimited Focus** cheat. The trainer resolves the same `(ped, slot)` chain as `_SET_PED_FOCUS_FRACTION` and writes the single flag byte that native owns:
+
+| Step | Address |
+| :--- | :--- |
+| ped handle → player object | `lookup(handle)` @ `0x5856F0` |
+| slot sub-object | `*(u64*)(obj + 0x70 + slot*8)` — slot `0` |
+| flag byte (scrambled against the flags at `+0xBB`) | `slot + 0xBA` |
+
+```
+r = rol8(bb, 3);  d = ((on ? 0xFE : 0xFF) << 4) | 0x0F
+slot[0xBA] = ror8(d, (r | 4) & 7) ^ r
+```
+
+Because the drain stops at the source, **nothing is written while you play** — the meter simply never depletes, and the camera/effects driven by it stay smooth. The switch state is read back from the game on connect (so it is truthful after a payload restart), and it is re-applied automatically if the player object is recreated (respawn/death).
+
+> Refilling `slot+0x58` on a timer — the usual "infinite" approach — does **not** survive active focus: the game recomputes that field every frame after the hook runs, so the bar drains again as soon as the ability is used.
+
+---
+
+## 📱 Web UI reliability (phone / PWA)
+
+- **Switches show what you tapped.** A toggle updates immediately and is held for 10 s while the request is in flight, so a status poll already on the wire cannot flip it back. If the request fails, the switch returns to the game's real state.
+- **No polling while busy.** `/api/status` is skipped while an action is pending and while the tab is hidden — the ELF's HTTP server is single-threaded, so a vehicle spawn used to freeze the UI.
+- **Timeouts instead of silence.** Requests abort after 15 s (20 s for connect) with a clear "trainer busy" message.
+- **The address field works everywhere.** The ELF serves `index.html` without substituting `__DEFAULT_IP__`, which left the literal placeholder in the box. It now falls back to the host the page was loaded from, remembers the last working `ip:port` in `localStorage`, accepts `192.168.1.50:744`, and defaults the port to `744`.
+- **Split POST bodies.** The ELF read each request with a single `recv()`, so on iOS Safari a body arriving in two TCP segments produced an empty toggle name — the UI answered " :OFF" and did nothing. Requests are now read to their declared `Content-Length`.
+- **No stale assets.** `Cache-Control: no-store` on HTML/JS/CSS and `/api/*`, and query strings are stripped before routing, so a payload update is picked up on reload.
+- **Touch handling.** `touch-action: manipulation` on buttons and switch rows removes the tap delay / double-tap zoom on mobile.
 
 ---
 
